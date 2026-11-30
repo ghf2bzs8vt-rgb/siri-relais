@@ -1,7 +1,16 @@
-const MODELS = ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.6-27b"];
 const SITE = "https://ghf2bzs8vt-rgb.github.io";
+const MODELS = ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "llama-3.1-8b-instant", "qwen/qwen3.6-27b"];
+const FAST = ["openai/gpt-oss-20b", "llama-3.1-8b-instant", "openai/gpt-oss-120b"];
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const clamp = (n, a, b) => Math.min(b, Math.max(a, n));
+const CORS = {
+  "Access-Control-Allow-Origin": SITE,
+  "Access-Control-Allow-Methods": "POST, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type",
+  "Vary": "Origin"
+};
+const json = (o, s = 200) =>
+  new Response(JSON.stringify(o), { status: s, headers: { ...CORS, "Content-Type": "application/json" } });
 
 function b64ToBlob(b64, type) {
   const bin = atob(b64);
@@ -46,7 +55,7 @@ async function prepPrompt(env, text, edit) {
   return null;
 }
 
-async function handleImage(env, body, json) {
+async function handleImage(env, body) {
   const text = String(body.prompt || "").trim().slice(0, 600);
   if (!text) return json({ error: "Description vide" }, 400);
   const edit = typeof body.image === "string" && body.image.startsWith("data:image/");
@@ -84,7 +93,7 @@ async function handleImage(env, body, json) {
   }
 }
 
-async function handleStt(env, body, json) {
+async function handleStt(env, body) {
   const audio = typeof body.audio === "string" ? body.audio : "";
   if (!audio || audio.length > 3500000) return json({ error: "Audio invalide ou trop long" }, 400);
   try {
@@ -99,82 +108,77 @@ async function handleStt(env, body, json) {
   }
 }
 
-export default {
-  async fetch(req, env) {
-    const origin = req.headers.get("Origin") || "";
-    const ok = origin === SITE;
-    const cors = {
-      "Access-Control-Allow-Origin": SITE,
-      "Access-Control-Allow-Methods": "POST, OPTIONS",
-      "Access-Control-Allow-Headers": "Content-Type",
-      "Vary": "Origin"
-    };
-    const json = (o, s = 200) =>
-      new Response(JSON.stringify(o), {
-        status: s,
-        headers: { ...cors, "Content-Type": "application/json" }
-      });
-
-    if (req.method === "OPTIONS") return new Response(null, { headers: cors });
-    if (req.method !== "POST" || !ok) return json({ error: "Accès refusé" }, 403);
-
-    let body;
-    try { body = await req.json(); } catch { return json({ error: "Requête invalide" }, 400); }
-
-    const path = new URL(req.url).pathname;
-    if (path === "/image") return handleImage(env, body, json);
-    if (path === "/stt") return handleStt(env, body, json);
-
-    const all = (Array.isArray(body.messages) ? body.messages : [])
-      .filter(m => m && typeof m.content === "string" && ["system", "user", "assistant"].includes(m.role));
-    const sys = all.filter(m => m.role === "system").slice(0, 1)
-      .map(m => ({ role: "system", content: m.content.slice(0, 14000) }));
-    const rest = all.filter(m => m.role !== "system").slice(-12)
-      .map(m => ({
-        role: m.role,
-        content: m.role === "assistant" ? m.content.slice(0, 1200) : m.content.slice(0, 16000)
-      }));
-    const messages = [...sys, ...rest];
-    if (!rest.length) return json({ error: "Message vide" }, 400);
-
-    const temp = (body.temperature !== undefined && isFinite(Number(body.temperature)))
-      ? clamp(Number(body.temperature), 0, 1) : 0.6;
-    const maxTok = clamp(parseInt(body.max_tokens) || 1200, 200, 4000);
-    const effort = body.effort === "medium" ? "medium" : "low";
-
-    let last = "";
-    for (const model of MODELS) {
-      for (let attempt = 0; attempt < 2; attempt++) {
-        try {
-          const payload = { model, messages, max_completion_tokens: maxTok, temperature: temp };
-          if (model.startsWith("openai/gpt-oss")) payload.reasoning_effort = effort;
-          const r = await fetch("https://api.groq.com/openai/v1/chat/completions", {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              "Authorization": "Bearer " + env.GROQ_KEY
-            },
-            body: JSON.stringify(payload)
-          });
-          const j = await r.json().catch(() => ({}));
-          const a = ((j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content) || "")
-            .replace(/<think>[\s\S]*?<\/think>/g, "").trim();
-          if (a) return json({ reply: a });
-          last = model + " (" + r.status + "): " + JSON.stringify(j).slice(0, 200);
-          if (r.status === 429 || r.status >= 500) {
-            if (attempt === 0) {
-              const ra = parseFloat(r.headers.get("retry-after")) || 2;
-              await sleep(Math.min(ra, 4) * 1000);
-              continue;
-            }
-          }
-          break;
-        } catch (e) {
-          last = model + ": " + e.message;
-          break;
+async function chatComplete(env, messages, o) {
+  const start = Date.now();
+  const list = o.fast ? FAST : MODELS;
+  let last = "", retryAfter = 0;
+  for (let round = 0; round < 2; round++) {
+    for (const model of list) {
+      if (Date.now() - start > 38000) break;
+      try {
+        const payload = { model, messages, max_completion_tokens: o.maxTok, temperature: o.temp };
+        if (model.startsWith("openai/gpt-oss")) payload.reasoning_effort = o.effort;
+        const r = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "Authorization": "Bearer " + env.GROQ_KEY },
+          body: JSON.stringify(payload)
+        });
+        const j = await r.json().catch(() => ({}));
+        const a = ((j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content) || "")
+          .replace(/<think>[\s\S]*?<\/think>/g, "").trim();
+        if (a) return { reply: a };
+        last = model + " (" + r.status + "): " + JSON.stringify(j).slice(0, 200);
+        if (r.status === 429) {
+          const ra = parseFloat(r.headers.get("retry-after"));
+          if (ra) retryAfter = Math.max(retryAfter, ra);
         }
+      } catch (e) {
+        last = model + ": " + e.message;
       }
     }
-    return json({ error: last }, 502);
+    if (round === 0) {
+      if (Date.now() - start > 30000) break;
+      await sleep(Math.min(Math.max(retryAfter, 1.5), 6) * 1000);
+    }
+  }
+  return { error: last };
+}
+
+export default {
+  async fetch(req, env) {
+    try {
+      const origin = req.headers.get("Origin") || "";
+      if (req.method === "OPTIONS") return new Response(null, { headers: CORS });
+      if (req.method !== "POST" || origin !== SITE) return json({ error: "Accès refusé" }, 403);
+
+      let body;
+      try { body = await req.json(); } catch { return json({ error: "Requête invalide" }, 400); }
+
+      const path = new URL(req.url).pathname;
+      if (path === "/image") return await handleImage(env, body);
+      if (path === "/stt") return await handleStt(env, body);
+
+      const all = (Array.isArray(body.messages) ? body.messages : [])
+        .filter(m => m && typeof m.content === "string" && ["system", "user", "assistant"].includes(m.role));
+      const sys = all.filter(m => m.role === "system").slice(0, 1)
+        .map(m => ({ role: "system", content: m.content.slice(0, 14000) }));
+      const rest = all.filter(m => m.role !== "system").slice(-12)
+        .map(m => ({
+          role: m.role,
+          content: m.role === "assistant" ? m.content.slice(0, 1200) : m.content.slice(0, 16000)
+        }));
+      const messages = [...sys, ...rest];
+      if (!rest.length) return json({ error: "Message vide" }, 400);
+
+      const temp = (body.temperature !== undefined && isFinite(Number(body.temperature)))
+        ? clamp(Number(body.temperature), 0, 1) : 0.6;
+      const maxTok = clamp(parseInt(body.max_tokens) || 1200, 200, 4000);
+      const effort = body.effort === "medium" ? "medium" : "low";
+
+      const r = await chatComplete(env, messages, { temp, maxTok, effort, fast: body.fast === true });
+      return r.reply ? json({ reply: r.reply }) : json({ error: r.error || "Aucune réponse" }, 502);
+    } catch (e) {
+      return json({ error: "Erreur serveur: " + String((e && e.message) || e).slice(0, 160) }, 500);
+    }
   }
 };
